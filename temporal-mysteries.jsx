@@ -525,14 +525,15 @@ const createSceneFallbackUrl = () => {
  * Generates artwork using Gemini 3.1 Flash Image via generateContent.
  * Uses progressive safe prompts and silent exponential backoff.
  */
-const generateImageWithRetry = async (basePrompt, safePrompt, userApiKey, aspectRatio = '3:4', fallbackUrl = null) => {
+const generateImageWithRetry = async (basePrompt, safePrompt, userApiKey, aspectRatio = '3:4', fallbackUrl = null, identityAnchor = '') => {
     const apiKey = userApiKey || '';
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${IMAGE_MODEL}:generateContent?key=${apiKey}`;
 
-    const lower = basePrompt.toLowerCase();
     const isScene = aspectRatio === '16:9';
-    const isWoman = lower.includes('woman') || lower.includes('female');
-    const genderStr = isWoman ? 'woman' : 'man';
+    // Fallback prompts must preserve who this is (ethnicity/origin, age, gender, era clothing).
+    // Degrading to a generic "man/woman" makes the image model default to Western faces
+    // that clash with the story (e.g. Chinese characters in a Chinese setting).
+    const anchor = safeText(identityAnchor).trim();
 
     const prompts = isScene
         ? [
@@ -543,8 +544,8 @@ const generateImageWithRetry = async (basePrompt, safePrompt, userApiKey, aspect
         : [
               basePrompt,
               safePrompt,
-              `Detailed portrait illustration of a ${genderStr}, era-appropriate attire, calm expression, cinematic lighting, concept art. Strictly no text, no watermark.`,
-              `Minimalist vintage oil portrait of a ${genderStr}. No text.`
+              `Detailed portrait illustration of ${anchor || 'the character described earlier'}, era-appropriate attire, calm expression, cinematic lighting, concept art. Facial features, hair and clothing must match that description exactly. Strictly no text, no watermark.`,
+              `Minimalist vintage oil portrait of ${anchor || 'the character described earlier'}. Facial features and clothing must match that description exactly. No text.`
           ];
 
     for (let pIdx = 0; pIdx < prompts.length; pIdx++) {
@@ -761,9 +762,11 @@ const generateLARPScenario = async (provider, model, apiKey, customTheme, langua
 4. 【主观沉浸视角(绝对强制)】：personal_background 和 secret_mission 必须完全采用该角色的绝对主观视角书写，绝对严禁出现任何上帝视角的括号备注。
 5. 【角色分散原则】：在案发初始阶段，尽量将所有角色分散在不同的房间（locations 中每个房间尽量只分配 1 人）。
 6. 【背景故事(background)】：包含谁先发现现场、众人聚齐原因及表面关系网，严禁剧透深层秘密！
-7. 【生图多元化与安全规范】：为场景和每个角色生成纯英文 visual_prompt。
-   - 绑定种族与时代服饰。
-   - 描写独特年龄段、面貌特征与穿搭气质，拒绝千篇一律。
+7. 【生图一致性与安全规范（极重要，画像与故事对不上是最严重的出戏）】：
+   - 先根据世界观设定、地点、时代和人物姓名，确定故事发生的国家/地区与人物族群构成，写进 visual_bible（纯英文）：国家/地区、年代、当地建筑与服饰风格、全体角色的族群/国籍构成。除非剧情明确写了某人是外国人或混血，否则本地角色必须与故事所在地的人群一致（例如中文姓名+中国地点=中国人长相，严禁生成欧美面孔；西班牙地点=西班牙/地中海面孔）。
+   - 每个角色必须填写 appearance_anchor（纯英文，一句话）：明确写出族群/国籍、性别、具体年龄段、发型发色、体型与时代服饰，例如 "Han Chinese man in his late 60s, short grey hair, weathered face, worn dark-green padded work jacket from 2008 China"。严禁只写 "a man / a woman / an old man" 这类没有族群信息的泛称。
+   - visual_prompt（纯英文）必须以 appearance_anchor 原句开头，再补充独特面貌、表情、职业道具与气质，拒绝千篇一律；scene_visual_prompt 必须写明国家/地区与年代的建筑、陈设特征。
+   - 年龄必须与 desc 一致（工作三十年的人不能是年轻人，即将退休的人不能是中年人，年轻角色不能显老）。
    - 严禁出现武器、血、暴力等危险词。
 8. 【时间线】：提供 3-4 条案发前的公开初始时间线 (initial_timeline)。
 务必全程使用【${langPrompt}】输出。`;
@@ -776,7 +779,8 @@ const generateLARPScenario = async (provider, model, apiKey, customTheme, langua
             truth: { type: 'STRING', description: '案件绝对真相（系统内定不可见）。' },
             caseName: { type: 'STRING', description: '案件名称' },
             corpse_location: { type: 'STRING', description: '核心案发现场所在的具体房间名称（必须存在于locations中）' },
-            scene_visual_prompt: { type: 'STRING', description: '纯英文纯场景提示词，无人物无危险词。' },
+            visual_bible: { type: 'STRING', description: '纯英文视觉圣经：故事国家/地区、年代、建筑与服饰风格、全体角色的族群/国籍构成。所有画像与场景图必须遵守。' },
+            scene_visual_prompt: { type: 'STRING', description: '纯英文纯场景提示词，必须写明国家/地区与年代的建筑陈设特征，无人物无危险词。' },
             initial_timeline: {
                 type: 'ARRAY',
                 description: '案发前的公开时间线事件（3-4条）',
@@ -810,18 +814,19 @@ const generateLARPScenario = async (provider, model, apiKey, customTheme, langua
                         id: { type: 'STRING', description: '简写英文id' },
                         name: { type: 'STRING' },
                         gender: { type: 'STRING', description: '男/女 或 Male/Female' },
-                        visual_prompt: { type: 'STRING', description: '纯英文外貌与服饰描写，无危险词。' },
+                        appearance_anchor: { type: 'STRING', description: '纯英文一句话身份锚点：族群/国籍+性别+具体年龄段+发型发色+体型+时代服饰，如 "Han Chinese woman in her early 30s, black bob hair, dark wool coat from 2008 China"。严禁只写 a man/a woman。' },
+                        visual_prompt: { type: 'STRING', description: '纯英文外貌与服饰描写，必须以 appearance_anchor 原句开头，无危险词。' },
                         desc: { type: 'STRING', description: '公开表面人设' },
                         public_relations: { type: 'STRING', description: '公开表面关系与传闻' },
                         personal_background: { type: 'STRING', description: '绝对主观视角的个人身世与隐秘关系' },
                         secret_mission: { type: 'STRING', description: '绝对主观视角的秘密与把柄任务' },
                         location: { type: 'STRING', description: '必须填写 locations 中存在的房间名' }
                     },
-                    required: ['id', 'name', 'gender', 'visual_prompt', 'desc', 'public_relations', 'personal_background', 'secret_mission', 'location']
+                    required: ['id', 'name', 'gender', 'appearance_anchor', 'visual_prompt', 'desc', 'public_relations', 'personal_background', 'secret_mission', 'location']
                 }
             }
         },
-        required: ['background', 'truth', 'caseName', 'corpse_location', 'scene_visual_prompt', 'initial_timeline', 'locations', 'roles']
+        required: ['background', 'truth', 'caseName', 'corpse_location', 'visual_bible', 'scene_visual_prompt', 'initial_timeline', 'locations', 'roles']
     };
     return await callUniversalLLM(system, user, schema, provider, model, apiKey, 0.9);
 };
@@ -2080,7 +2085,7 @@ const SetupMenu = ({ onStartGenerate, onBack, lang, apiProvider, apiModel, apiKe
                         <button
                             className="main-btn"
                             style={{ flex: 2, background: 'var(--crimson)', color: 'var(--white)', borderColor: 'var(--crimson)', marginBottom: 0 }}
-                            onClick={() => onStartGenerate(theme, difficulty, clampedCount, style)}
+                            onClick={() => onStartGenerate(theme, difficulty, clampedCount, style, era, genre)}
                             disabled={isGeneratingTheme || !theme.trim()}
                         >
                             {loc('btnBuild', lang)}
@@ -2912,19 +2917,38 @@ export default function App() {
         }
     }, [currentSus, gameState]);
 
-    const handleStartGenerate = async (theme, difficulty, count, artStyle = '写实') => {
+    const handleStartGenerate = async (theme, difficulty, count, artStyle = '写实', era = '', genre = '') => {
         setGameDifficulty(difficulty);
         setGameTheme(theme);
         setGameState('generating');
 
         try {
             setLoadingPhase(loc('genWorld', gameLanguage));
-            const newScenario = await generateLARPScenario(apiProvider, apiModel, apiKey, theme, gameLanguage, count);
+            const constraints = [era, genre].filter((v) => v && !v.includes('任意')).join('；');
+            const scenarioTheme = constraints ? `${theme}\n【硬性设定】时代/类型必须符合：${constraints}。人物姓名、地点、服饰与建筑必须与该时代和地区一致。` : theme;
+            const newScenario = await generateLARPScenario(apiProvider, apiModel, apiKey, scenarioTheme, gameLanguage, count);
+
+            // Normalize model output: duplicate role ids would overwrite portraits/state,
+            // and a role location outside the map would strand the character off-map.
+            const validLocNames = (newScenario.locations || []).map((l) => l.name).filter(Boolean);
+            const seenIds = new Set();
+            (newScenario.roles || []).forEach((r, idx) => {
+                let rid = safeText(r.id).trim() || `role_${idx + 1}`;
+                while (seenIds.has(rid)) rid = `${rid}_${idx + 1}`;
+                seenIds.add(rid);
+                r.id = rid;
+                if (validLocNames.length && !validLocNames.includes(r.location)) {
+                    r.location = validLocNames[idx % validLocNames.length];
+                }
+            });
+            if (validLocNames.length && !validLocNames.includes(newScenario.corpse_location)) {
+                newScenario.corpse_location = validLocNames[0];
+            }
 
             let mIdx = 0;
             let fIdx = 0;
             (newScenario.roles || []).forEach((r) => {
-                const isFemale = r.gender && /女|female|mujer|^f$/i.test(r.gender);
+                const isFemale = r.gender && /女|female|woman|femenin|mujer|^f$/i.test(r.gender);
                 if (isFemale) {
                     r.voiceName = FEMALE_VOICES[fIdx % FEMALE_VOICES.length];
                     fIdx++;
@@ -2938,9 +2962,13 @@ export default function App() {
             const imgKey = apiProvider === 'Gemini' ? apiKey : '';
             setLoadingPhase(loc('genScene', gameLanguage));
 
-            const sPrompt = `Atmospheric establishing concept art of ${newScenario.scene_visual_prompt}. Style: ${artStyle}, moody cinematic lighting, masterpiece. STRICTLY NO WORDS, NO TEXT, NO PEOPLE.`;
-            const safeSPrompt = `Moody establishing shot of a mysterious location. Style: ${artStyle}, concept art. STRICTLY NO TEXT.`;
-            const scenePromise = generateImageWithRetry(sPrompt, safeSPrompt, imgKey, '16:9', createSceneFallbackUrl());
+            const visualBible = safeText(newScenario.visual_bible).trim();
+            const styleText = !artStyle || artStyle.includes('任意')
+                ? 'cinematic concept art consistent with the world visual rules'
+                : artStyle;
+            const sPrompt = `Atmospheric establishing concept art of ${newScenario.scene_visual_prompt}. World visual rules (country, era, architecture, clothing culture): ${visualBible}. Style: ${styleText}, moody cinematic lighting, masterpiece. STRICTLY NO WORDS, NO TEXT, NO PEOPLE.`;
+            const safeSPrompt = `Moody establishing shot of a mysterious location. World visual rules: ${visualBible}. Style: ${styleText}, concept art. STRICTLY NO TEXT, NO PEOPLE.`;
+            const scenePromise = generateImageWithRetry(sPrompt, safeSPrompt, imgKey, '16:9', createSceneFallbackUrl(), visualBible);
 
             const newPortraits = {};
             const roles = newScenario.roles || [];
@@ -2953,16 +2981,22 @@ export default function App() {
                 );
                 await Promise.all(
                     batch.map(async (role) => {
-                        const isFemale = role.gender && /女|female|mujer|^f$/i.test(role.gender);
+                        const isFemale = role.gender && /女|female|woman|femenin|mujer|^f$/i.test(role.gender);
                         const engGender = isFemale ? 'woman' : 'man';
-                        const pPrompt = `Highly detailed portrait concept art of a ${engGender}. Setting: ${theme}. Details: ${role.visual_prompt}. Style: ${artStyle}, expressive distinct facial features, cinematic lighting, masterpiece. NO TEXT, NO WATERMARKS, NO WEAPONS.`;
-                        const safePPrompt = `Portrait illustration of a ${engGender}. Style: ${artStyle}, details: ${role.visual_prompt}. Peaceful expression, cinematic lighting. NO TEXT.`;
+                        // Identity anchor first AND last: burying ethnicity/age mid-prompt
+                        // (or omitting it) makes the image model default to Western faces.
+                        const anchor = safeText(role.appearance_anchor).trim()
+                            || safeText(role.visual_prompt).trim()
+                            || `${engGender} from this setting: ${theme}`;
+                        const pPrompt = `Highly detailed portrait concept art of ${anchor}. Setting: ${theme}. World visual rules: ${visualBible}. Details: ${role.visual_prompt}. Style: ${styleText}, expressive distinct facial features, cinematic lighting, masterpiece. The person's ethnicity, age, hair and clothing must match exactly: ${anchor}. NO TEXT, NO WATERMARKS, NO WEAPONS.`;
+                        const safePPrompt = `Portrait illustration of ${anchor}. World visual rules: ${visualBible}. Style: ${styleText}, details: ${role.visual_prompt}. Peaceful expression, cinematic lighting. Ethnicity, age and clothing must match: ${anchor}. NO TEXT.`;
                         newPortraits[role.id] = await generateImageWithRetry(
                             pPrompt,
                             safePPrompt,
                             imgKey,
                             '3:4',
-                            createSilhouetteUrl(role.name)
+                            createSilhouetteUrl(role.name),
+                            anchor
                         );
                     })
                 );
